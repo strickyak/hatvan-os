@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -33,11 +34,15 @@ var (
 	curlyEscapeFlag      = flag.Bool("curly-escape", true, "escape unusual characters as '{%d}'")
 	traceTrapFlag        = flag.Bool("trace-trap", false, "print system call trap trace to stderr")
 	sharedCurtainFlag    = flag.String("shared-curtain", "0xE000", "shared memory curtain address for tasks 0, 1, and 2")
-	engineFlag           = flag.String("engine", "hatvan", "emulation engine: \"hatvan\" (default), \"flat65280v2\", or \"deep65280v2\"")
-	ramFlag              = flag.String("ram", "512k", "RAM size for deep65280v2: \"128k\", \"512k\", or \"2m\"")
+	engineFlag           = flag.String("engine", "hatvan", "emulation engine: \"hatvan\" (default), \"flat65280v2\", \"deep65280v2\", \"multicomp09fuzix\", or \"jamesbrown\"")
+	ramFlag              = flag.String("ram", "512k", "RAM size for deep65280v2: \"128k\", \"256k\", \"512k\", or \"2m\"")
 	embiggenFlag         = flag.Bool("embiggen", false, "enable EMBIGGEN 8KB page mapping at $FF40..$FF47")
 	coco6BitDacOutFlag   = flag.String("coco-6bit-dac-out", "", "write 8000 Hz 8-bit unsigned mono WAV from CoCo 6-bit DAC at $FF20 (assuming 2*0.89 MHz clock)")
 	coco3GimeTimerFlag   = flag.Bool("coco3-gime-timer", false, "enable CoCo 3 GIME programmable timer ($FF90..$FF95)")
+	jamesBrownFlag       = flag.Bool("jamesbrown", false, "emulate tfr911h_jamesbrown (256KB CoCo 3 GIME/MMU, Track-34 boot, Becker/Info/Audio/RTC)")
+	tetherStdioFlag      = flag.Bool("tether-stdio", false, "speak tether COBS wire protocol over stdin/stdout (tunneling console + foggynet Becker serial)")
+	tetherListenFlag     = flag.String("tether-listen", "", "listen on TCP <host:port> for a tether COBS wire connection")
+	cobsChecksumsFlag    = flag.Bool("cobs-checksums", true, "use 1's-complement checksums on tether COBS packets")
 )
 
 func main() {
@@ -51,17 +56,54 @@ func main() {
 		os.Setenv("HATVAN_TRACE_TRAP", "1")
 	}
 
-	args := flag.Args()
-	if len(args) < 1 {
-		flag.Usage()
-		os.Exit(1)
+	var explicitCurly, explicitMaxSec bool
+	flag.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "curly-escape":
+			explicitCurly = true
+		case "max-seconds":
+			explicitMaxSec = true
+		}
+	})
+
+	if *jamesBrownFlag {
+		*engineFlag = "jamesbrown"
 	}
 
-	binPath := args[0]
+	args := flag.Args()
+	var binPath string
 	var listPaths []string
-	for _, a := range args[1:] {
-		if strings.HasSuffix(a, ".list") || strings.HasSuffix(a, ".lst") || strings.HasSuffix(a, ".listing") {
-			listPaths = append(listPaths, a)
+	if *engineFlag == "jamesbrown" {
+		for _, a := range args {
+			lower := strings.ToLower(a)
+			if strings.HasSuffix(lower, ".list") || strings.HasSuffix(lower, ".lst") || strings.HasSuffix(lower, ".listing") {
+				listPaths = append(listPaths, a)
+			} else if *disk0Flag == "" && strings.HasSuffix(lower, ".dsk") {
+				*disk0Flag = a
+			} else if binPath == "" {
+				binPath = a
+			}
+		}
+		if *disk0Flag == "" && binPath == "" {
+			fmt.Fprintf(os.Stderr, "Usage: gep9 --jamesbrown -disk0 <tfr911-jamesbrown.dsk> [options]\n")
+			os.Exit(1)
+		}
+		if !explicitCurly {
+			*curlyEscapeFlag = false
+		}
+		if !explicitMaxSec {
+			*maxSecondsFlag = 0
+		}
+	} else {
+		if len(args) < 1 {
+			flag.Usage()
+			os.Exit(1)
+		}
+		binPath = args[0]
+		for _, a := range args[1:] {
+			if strings.HasSuffix(a, ".list") || strings.HasSuffix(a, ".lst") || strings.HasSuffix(a, ".listing") {
+				listPaths = append(listPaths, a)
+			}
 		}
 	}
 
@@ -76,8 +118,10 @@ func main() {
 		bus.Engine = gep9.EngineDeep65280v2
 	case "multicomp09fuzix", "multicomp09fuxiz":
 		bus.Engine = gep9.EngineMulticomp09Fuzix
+	case "jamesbrown":
+		bus.Engine = gep9.EngineJamesBrown
 	default:
-		fmt.Fprintf(os.Stderr, "Error: unknown engine %q (must be \"hatvan\", \"flat65280v2\", \"deep65280v2\", or \"multicomp09fuzix\")\n", *engineFlag)
+		fmt.Fprintf(os.Stderr, "Error: unknown engine %q (must be \"hatvan\", \"flat65280v2\", \"deep65280v2\", \"multicomp09fuzix\", or \"jamesbrown\")\n", *engineFlag)
 		os.Exit(1)
 	}
 
@@ -128,50 +172,64 @@ func main() {
 	attachDisk(bus, 2, *disk2Flag)
 	attachDisk(bus, 3, *disk3Flag)
 
-	// 2. Load program binary (Raw 64KB .img/.rom or DECB format)
-	fileData, err := os.ReadFile(binPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading binary %q: %v\n", binPath, err)
-		os.Exit(1)
-	}
-
+	// 2. Load program binary or Track-34 boot (for --jamesbrown)
 	var decb *gep9.DECB
-	isRaw := strings.HasSuffix(strings.ToLower(binPath), ".img") ||
-		strings.HasSuffix(strings.ToLower(binPath), ".rom") ||
-		len(fileData) == 65536
-
-	if isRaw {
-		if len(fileData) > 65536 {
-			fmt.Fprintf(os.Stderr, "Error: raw image %q exceeds 64KB (%d bytes)\n", binPath, len(fileData))
-			os.Exit(1)
-		}
-		if err := bus.LoadRawImage(fileData); err != nil {
-			fmt.Fprintf(os.Stderr, "Error loading raw image %q: %v\n", binPath, err)
+	if bus.Engine == gep9.EngineJamesBrown && binPath == "" {
+		if err := bus.BootJamesBrownFromDisk0(); err != nil {
+			fmt.Fprintf(os.Stderr, "Error booting jamesbrown from drive 0: %v\n", err)
 			os.Exit(1)
 		}
 		cpu.Reset()
 	} else {
-		decb, err = gep9.LoadDECBFile(binPath)
+		fileData, err := os.ReadFile(binPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error loading DECB file %q: %v\n", binPath, err)
+			fmt.Fprintf(os.Stderr, "Error reading binary %q: %v\n", binPath, err)
 			os.Exit(1)
 		}
-		bus.LoadDECBIntoTask(0, decb)
-		cpu.Reset()
-		if decb.HasExec {
-			cpu.PC = decb.ExecAddr
-		}
-		if (*coco6BitDacOutFlag != "" || *coco3GimeTimerFlag) &&
-			(bus.Engine == gep9.EngineFlat65280v2 || bus.Engine == gep9.EngineDeep65280v2) &&
-			cpu.S == 0 {
-			// Install top-level RTS exit trampoline at $01FC: LDA #$FC; STA $FF87
-			bus.WriteByte(0x01FC, 0x86)
-			bus.WriteByte(0x01FD, 0xFC)
-			bus.WriteByte(0x01FE, 0xB7)
-			bus.WriteByte(0x01FF, 0xFF)
-			bus.WriteByte(0x0200, 0x87)
-			bus.WriteWord(0x01FA, 0x01FC)
-			cpu.S = 0x01FA
+
+		isRaw := strings.HasSuffix(strings.ToLower(binPath), ".img") ||
+			strings.HasSuffix(strings.ToLower(binPath), ".rom") ||
+			len(fileData) == 65536
+
+		if isRaw {
+			if len(fileData) > 65536 {
+				fmt.Fprintf(os.Stderr, "Error: raw image %q exceeds 64KB (%d bytes)\n", binPath, len(fileData))
+				os.Exit(1)
+			}
+			if bus.Engine == gep9.EngineJamesBrown {
+				bus.InitJamesBrown()
+			}
+			if err := bus.LoadRawImage(fileData); err != nil {
+				fmt.Fprintf(os.Stderr, "Error loading raw image %q: %v\n", binPath, err)
+				os.Exit(1)
+			}
+			cpu.Reset()
+		} else {
+			if bus.Engine == gep9.EngineJamesBrown {
+				bus.InitJamesBrown()
+			}
+			decb, err = gep9.LoadDECBFile(binPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error loading DECB file %q: %v\n", binPath, err)
+				os.Exit(1)
+			}
+			bus.LoadDECBIntoTask(0, decb)
+			cpu.Reset()
+			if decb.HasExec {
+				cpu.PC = decb.ExecAddr
+			}
+			if (*coco6BitDacOutFlag != "" || *coco3GimeTimerFlag) &&
+				(bus.Engine == gep9.EngineFlat65280v2 || bus.Engine == gep9.EngineDeep65280v2) &&
+				cpu.S == 0 {
+				// Install top-level RTS exit trampoline at $01FC: LDA #$FC; STA $FF87
+				bus.WriteByte(0x01FC, 0x86)
+				bus.WriteByte(0x01FD, 0xFC)
+				bus.WriteByte(0x01FE, 0xB7)
+				bus.WriteByte(0x01FF, 0xFF)
+				bus.WriteByte(0x0200, 0x87)
+				bus.WriteWord(0x01FA, 0x01FC)
+				cpu.S = 0x01FA
+			}
 		}
 	}
 
@@ -233,30 +291,58 @@ func main() {
 		}
 	}
 
-	// 5. Setup console input
+	// 5. Setup console / tether wire I/O
+	var tetherSess *gep9.TetherSession
+	var tetherConn net.Conn
 	stdinCh := make(chan byte, 1024)
-	go func() {
-		buf := make([]byte, 256)
-		for {
-			n, err := os.Stdin.Read(buf)
-			if n > 0 {
-				for i := 0; i < n; i++ {
-					stdinCh <- buf[i]
+	initialInputPending := false
+
+	if *tetherStdioFlag {
+		tetherSess = gep9.StartTetherSession(os.Stdin, os.Stdout, bus, *cobsChecksumsFlag)
+		if *inputFlag != "" {
+			bus.EnqueueString(unescapeString(*inputFlag))
+		}
+	} else if *tetherListenFlag != "" {
+		ln, err := net.Listen("tcp", *tetherListenFlag)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error listening on %q: %v\n", *tetherListenFlag, err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "[gep9: waiting for tether connection on %s]\n", ln.Addr().String())
+		conn, err := ln.Accept()
+		_ = ln.Close()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error accepting tether connection: %v\n", err)
+			os.Exit(1)
+		}
+		tetherConn = conn
+		tetherSess = gep9.StartTetherSession(conn, conn, bus, *cobsChecksumsFlag)
+		if *inputFlag != "" {
+			bus.EnqueueString(unescapeString(*inputFlag))
+		}
+	} else {
+		go func() {
+			buf := make([]byte, 256)
+			for {
+				n, err := os.Stdin.Read(buf)
+				if n > 0 {
+					for i := 0; i < n; i++ {
+						stdinCh <- buf[i]
+					}
+				}
+				if err != nil {
+					close(stdinCh)
+					return
 				}
 			}
-			if err != nil {
-				close(stdinCh)
-				return
-			}
-		}
-	}()
+		}()
 
-	initialInputPending := false
-	if *inputFlag != "" {
-		initialInputPending = true
-		bus.EnqueueString(unescapeString(*inputFlag))
-	} else {
-		bus.StdinChan = stdinCh
+		if *inputFlag != "" {
+			initialInputPending = true
+			bus.EnqueueString(unescapeString(*inputFlag))
+		} else {
+			bus.StdinChan = stdinCh
+		}
 	}
 
 	const cocoDacCpuHz = 1780000 // 2 * 0.89 MHz (CoCo 3)
@@ -264,9 +350,20 @@ func main() {
 	var dacCycleAccum uint64
 	var dacSamples []byte
 
+	var flushOnce bool
 	flushDisks := func() {
+		if flushOnce {
+			return
+		}
+		flushOnce = true
 		diskPaths := []string{*disk0Flag, *disk1Flag, *disk2Flag, *disk3Flag}
 		for i, p := range diskPaths {
+			if i < len(bus.DiskFiles) && bus.DiskFiles[i] != nil {
+				_ = bus.DiskFiles[i].Sync()
+				_ = bus.DiskFiles[i].Close()
+				bus.DiskFiles[i] = nil
+				continue
+			}
 			if p != "" && i < len(bus.Disks) && bus.Disks[i] != nil {
 				if err := os.WriteFile(p, bus.Disks[i], 0644); err != nil {
 					fmt.Fprintf(os.Stderr, "Warning: failed to flush disk image %q: %v\n", p, err)
@@ -278,12 +375,19 @@ func main() {
 				fmt.Fprintf(os.Stderr, "Warning: failed to write WAV file %q: %v\n", *coco6BitDacOutFlag, err)
 			}
 		}
+		if tetherConn != nil {
+			_ = tetherConn.Close()
+		}
 	}
 	defer flushDisks()
 
 	bus.OnHalt = func(code int) {
 		if *traceFlag || *printCyclesFlag || os.Getenv("HATVAN_PRINT_CYCLES") != "" {
 			fmt.Fprintf(os.Stderr, "[gep9 finished: %d total cycles executed]\n", cpu.Cycles)
+		}
+		if tetherSess != nil {
+			tetherSess.SendShutdown(code)
+			tetherSess.Close()
 		}
 		flushDisks()
 		os.Exit(code)
@@ -346,6 +450,18 @@ func main() {
 		}
 	}()
 
+	// Real-time 60 Hz wall-clock VBORD IRQ ticker for interactive --jamesbrown
+	jbWallClock60Hz := bus.Engine == gep9.EngineJamesBrown && *maxCyclesFlag == 0
+	if jbWallClock60Hz {
+		go func() {
+			ticker := time.NewTicker(time.Second / 60)
+			defer ticker.Stop()
+			for range ticker.C {
+				bus.JamesBrownTick60Hz()
+			}
+		}()
+	}
+
 	for !cpu.Halted {
 		pc := cpu.PC
 		history[hIdx] = historyEntry{
@@ -372,7 +488,14 @@ func main() {
 			break
 		}
 
-		if *coco3GimeTimerFlag {
+		if jbWallClock60Hz && (cpu.Waiting || cpu.SyncWaiting) && bus.WakeChan != nil {
+			select {
+			case <-bus.WakeChan:
+			case <-time.After(1 * time.Millisecond):
+			}
+		}
+
+		if *coco3GimeTimerFlag || bus.Engine == gep9.EngineJamesBrown {
 			bus.AdvanceGimeTimer(uint64(c))
 		}
 
@@ -389,6 +512,13 @@ func main() {
 			if cyclesSinceTick >= cyclesPerTick {
 				cyclesSinceTick -= cyclesPerTick
 				bus.TimerTick()
+			}
+		} else if bus.Engine == gep9.EngineJamesBrown && !jbWallClock60Hz {
+			cyclesSinceTick += uint64(c)
+			cpt := uint64(*cpuClockHz / 60)
+			if cpt > 0 && cyclesSinceTick >= cpt {
+				cyclesSinceTick %= cpt
+				bus.JamesBrownTick60Hz()
 			}
 		} else if bus.Engine == gep9.EngineFlat65280v2 || bus.Engine == gep9.EngineDeep65280v2 {
 			cyclesSinceTick += uint64(c)
@@ -467,6 +597,12 @@ func attachDisk(b *gep9.Bus, drive int, path string) {
 		return
 	}
 	b.Disks[drive] = data
+	b.DiskPaths[drive] = path
+	if b.Engine == gep9.EngineJamesBrown {
+		if f, err := os.OpenFile(path, os.O_RDWR, 0644); err == nil {
+			b.DiskFiles[drive] = f
+		}
+	}
 }
 
 func lookupSource(pc uint16, decb *gep9.DECB, listings []*gep9.Listing) string {

@@ -15,10 +15,11 @@ import (
 type EngineType string
 
 const (
-	EngineHatvan          EngineType = "hatvan"
-	EngineFlat65280v2    EngineType = "flat65280v2"
-	EngineDeep65280v2    EngineType = "deep65280v2"
+	EngineHatvan           EngineType = "hatvan"
+	EngineFlat65280v2      EngineType = "flat65280v2"
+	EngineDeep65280v2      EngineType = "deep65280v2"
 	EngineMulticomp09Fuzix EngineType = "multicomp09fuzix"
+	EngineJamesBrown       EngineType = "jamesbrown"
 )
 
 var (
@@ -60,6 +61,8 @@ type Bus struct {
 	DiskTargetTask byte      // $FF18: Target task
 	DiskTargetAddr uint32    // $FF19..$FF1B: 24-bit task memory address (Big-Endian)
 	Disks          [4][]byte // Up to 4 disk images
+	DiskFiles      [4]*os.File
+	DiskPaths      [4]string
 
 	// Hatvan TaskFuse ($FF20)
 	TaskFuseArmed  bool
@@ -109,10 +112,13 @@ type Bus struct {
 	EmbiggenBlocks [256][256]*[8192]byte
 
 	// flat65280v2 EMUDSK registers ($FF80..$FF86)
-	EmuDskLSN    uint32 // $FF80..$FF82: 24-bit LSN
-	EmuDskStatus byte   // $FF83: Command / Status
-	EmuDskBuffer uint16 // $FF84..$FF85: 16-bit RAM buffer pointer
-	EmuDskDrive  byte   // $FF86: Drive unit selection (0 or 1)
+	EmuDskLSN      uint32 // $FF80..$FF82: 24-bit LSN
+	EmuDskStatus   byte   // $FF83: Command / Status
+	EmuDskBuffer   uint16 // $FF84..$FF85: 16-bit RAM buffer pointer
+	EmuDskDrive    byte   // $FF86: Drive unit selection (0..3)
+	EmuDskFifoBuf  [256]byte
+	EmuDskFifoIdx  uint8
+	EmuDskFifoMode bool
 
 	// flat65280v2 CLOCK_AND_STOP register ($FF87)
 	ClockAndStop byte // $FF87: Bit 0 = Tick, Bit 1 = IRQ En, Bits 4..5 = Rate, $FC=exit(0), $FD=exit(1), $FE=crash
@@ -143,6 +149,27 @@ type Bus struct {
 	// multicomp09fuzix 50Hz Timer ($FFDD)
 	McTimerEn      bool // bit 1: Timer enable
 	McTimerPending bool // bit 7: Interrupt pending
+
+	// jamesbrown (tfr911h_jamesbrown) devices & tunnel state
+	JbVectorRam        [16]byte
+	JbGimeRegs         [16]byte
+	JbPalette          [16]byte
+	JbVbordPending     bool
+	JbAudioCtrl        byte // $FF42: bit 0 click, bit 1 bell, bit 7 raw tether arrows
+	JbSn76489Writes    uint64
+	JbInfoBuf          []byte
+	JbInfoPos          int
+	JbBeckerRx         []byte
+	JbBeckerRxCount    uint64
+	JbBeckerTxCount    uint64
+	JbBeckerEmptyPolls int
+	JbOnBeckerTx       func(b byte)
+	JbOnBeckerFlush    func()
+	JbWallBaseUnix     int64
+	JbWallSetMonoUnix  int64
+	JbWallSet          bool
+	TetherActive       bool
+	WakeChan           chan struct{}
 
 	// Callback when IRQ / FIRQ line state changes
 	OnIRQChanged  func(asserted bool)
@@ -192,6 +219,8 @@ func NewBus() *Bus {
 		b.McMap1[s] = byte(s)
 	}
 	b.McSdCtl = 0x80
+	b.JbAudioCtrl = 0x03
+	b.WakeChan = make(chan struct{}, 1)
 	return b
 }
 
@@ -241,6 +270,13 @@ func (b *Bus) deepPhysAddr(addr uint16) uint32 {
 func (b *Bus) ReadByte(addr uint16) byte {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	if b.Engine == EngineJamesBrown {
+		if addr >= 0xFF00 {
+			return b.readIOJamesBrown(addr)
+		}
+		return b.PhysRam[b.jbPhysAddr(addr)]
+	}
 
 	if b.Engine == EngineMulticomp09Fuzix {
 		if addr >= 0xFFD0 && addr <= 0xFFDF {
@@ -301,6 +337,15 @@ func (b *Bus) WriteByte(addr uint16, val byte) {
 
 	if b.OnWrite != nil {
 		b.OnWrite(addr, val)
+	}
+
+	if b.Engine == EngineJamesBrown {
+		if addr >= 0xFF00 {
+			b.writeIOJamesBrown(addr, val)
+			return
+		}
+		b.PhysRam[b.jbPhysAddr(addr)] = val
+		return
 	}
 
 	if b.Engine == EngineMulticomp09Fuzix {
@@ -648,7 +693,16 @@ func (b *Bus) writeIO(addr uint16, val byte) {
 
 func (b *Bus) evalIRQ() {
 	var asserted bool
-	if b.Engine == EngineMulticomp09Fuzix {
+	if b.Engine == EngineJamesBrown {
+		rdrf := len(b.ConsoleIn) > 0
+		rxIrq := rdrf && (b.AciaCtrl&0x80) != 0
+		txIrq := (b.AciaCtrl & 0x60) == 0x20
+		aciaIRQ := rxIrq || txIrq
+		ien := (b.GimeInit0 & 0x20) != 0
+		vbordIRQ := ien && (b.GimeIrqEn&0x08) != 0 && b.JbVbordPending
+		tmrIRQ := ien && (b.GimeIrqEn&0x20) != 0 && (b.GimeIrqPending&0x20) != 0
+		asserted = aciaIRQ || vbordIRQ || tmrIRQ
+	} else if b.Engine == EngineMulticomp09Fuzix {
 		asserted = b.McTimerPending
 	} else if b.Engine == EngineFlat65280v2 || b.Engine == EngineDeep65280v2 {
 		rdrf := len(b.ConsoleIn) > 0
@@ -660,14 +714,26 @@ func (b *Bus) evalIRQ() {
 	} else {
 		asserted = (b.RegStat & b.RegCtrl & 0x03) != 0
 	}
+	if asserted {
+		b.notifyWake()
+	}
 	if b.OnIRQChanged != nil {
 		b.OnIRQChanged(asserted)
 	}
 }
 
 func (b *Bus) evalFIRQ() {
-	asserted := (b.Engine == EngineFlat65280v2 || b.Engine == EngineDeep65280v2) &&
-		b.Coco3GimeTimerEnabled && (b.GimeFirqPending&b.GimeFirqEn) != 0
+	var asserted bool
+	if b.Engine == EngineJamesBrown {
+		fen := (b.GimeInit0 & 0x10) != 0
+		asserted = fen && (b.GimeFirqPending&b.GimeFirqEn) != 0
+	} else {
+		asserted = (b.Engine == EngineFlat65280v2 || b.Engine == EngineDeep65280v2) &&
+			b.Coco3GimeTimerEnabled && (b.GimeFirqPending&b.GimeFirqEn) != 0
+	}
+	if asserted {
+		b.notifyWake()
+	}
 	if b.OnFIRQChanged != nil {
 		b.OnFIRQChanged(asserted)
 	}
@@ -799,6 +865,10 @@ func (b *Bus) McTimerTick() {
 
 // TimerTick signals a 60Hz timer tick.
 func (b *Bus) TimerTick() {
+	if b.Engine == EngineJamesBrown {
+		b.JamesBrownTick60Hz()
+		return
+	}
 	if b.Engine == EngineFlat65280v2 || b.Engine == EngineDeep65280v2 || b.Engine == EngineMulticomp09Fuzix {
 		return // Handled via ClockTick or McTimerTick
 	}
@@ -1095,6 +1165,11 @@ func (b *Bus) readEmuDsk(addr uint16) byte {
 	case 0xFF83:
 		return b.EmuDskStatus
 	case 0xFF84:
+		if b.EmuDskFifoMode {
+			val := b.EmuDskFifoBuf[b.EmuDskFifoIdx]
+			b.EmuDskFifoIdx++
+			return val
+		}
 		return byte(b.EmuDskBuffer >> 8)
 	case 0xFF85:
 		return byte(b.EmuDskBuffer)
@@ -1119,12 +1194,27 @@ func (b *Bus) writeEmuDsk(addr uint16, val byte) {
 		b.EmuDskBuffer = (b.EmuDskBuffer & 0x00FF) | (uint16(val) << 8)
 	case 0xFF85:
 		b.EmuDskBuffer = (b.EmuDskBuffer & 0xFF00) | uint16(val)
+		if b.EmuDskFifoMode {
+			b.EmuDskFifoBuf[b.EmuDskFifoIdx] = val
+			b.EmuDskFifoIdx++
+		}
 	case 0xFF86:
 		b.EmuDskDrive = val
 	}
 }
 
 func (b *Bus) executeEmuDskCommand(cmd byte) {
+	if cmd == 0x02 { // Close / park (fast no-op even if drive unmounted)
+		b.EmuDskStatus = 0
+		return
+	}
+	if cmd == 0x11 { // Reset write FIFO
+		b.EmuDskFifoMode = true
+		b.EmuDskFifoIdx = 0
+		b.EmuDskStatus = 0
+		return
+	}
+
 	drv := int(b.EmuDskDrive)
 	if drv < 0 || drv >= len(b.Disks) || b.Disks[drv] == nil {
 		b.EmuDskStatus = 2 // Drive not enabled / not ready
@@ -1132,7 +1222,9 @@ func (b *Bus) executeEmuDskCommand(cmd byte) {
 	}
 	disk := b.Disks[drv]
 	offset := int(b.EmuDskLSN) * 256
-	if offset+256 > len(disk) {
+	sparse := b.Engine == EngineJamesBrown || cmd == 0x10 || cmd == 0x12
+
+	if !sparse && offset+256 > len(disk) {
 		b.EmuDskStatus = 6 // Seek / range error
 		return
 	}
@@ -1140,41 +1232,80 @@ func (b *Bus) executeEmuDskCommand(cmd byte) {
 	bufAddr := b.EmuDskBuffer
 
 	switch cmd {
-	case 0: // Read Sector
+	case 0: // DMA Read Sector
+		b.EmuDskFifoMode = false
 		for i := 0; i < 256; i++ {
 			targetAddr := bufAddr + uint16(i)
 			if targetAddr >= 0xFF00 {
 				b.EmuDskStatus = 6 // Buffer cannot cross into I/O page
 				return
 			}
-			if b.Engine == EngineDeep65280v2 {
-				b.PhysRam[b.deepPhysAddr(targetAddr)] = disk[offset+i]
+			var v byte
+			if offset+i < len(disk) {
+				v = disk[offset+i]
+			}
+			if b.Engine == EngineJamesBrown {
+				b.PhysRam[b.jbPhysAddr(targetAddr)] = v
+			} else if b.Engine == EngineDeep65280v2 {
+				b.PhysRam[b.deepPhysAddr(targetAddr)] = v
 			} else {
-				b.Memory[0][targetAddr] = disk[offset+i]
+				b.Memory[0][targetAddr] = v
 			}
 		}
 		b.EmuDskStatus = 0
 
-	case 1: // Write Sector
+	case 1: // DMA Write Sector
+		b.EmuDskFifoMode = false
+		var sec [256]byte
 		for i := 0; i < 256; i++ {
 			srcAddr := bufAddr + uint16(i)
 			if srcAddr >= 0xFF00 {
 				b.EmuDskStatus = 6
 				return
 			}
-			if b.Engine == EngineDeep65280v2 {
-				disk[offset+i] = b.PhysRam[b.deepPhysAddr(srcAddr)]
+			if b.Engine == EngineJamesBrown {
+				sec[i] = b.PhysRam[b.jbPhysAddr(srcAddr)]
+			} else if b.Engine == EngineDeep65280v2 {
+				sec[i] = b.PhysRam[b.deepPhysAddr(srcAddr)]
 			} else {
-				disk[offset+i] = b.Memory[0][srcAddr]
+				sec[i] = b.Memory[0][srcAddr]
+			}
+		}
+		b.commitDiskSectorWrite(drv, offset, sec[:])
+		b.EmuDskStatus = 0
+
+	case 0x10: // FIFO Read Sector
+		b.EmuDskFifoMode = true
+		b.EmuDskFifoIdx = 0
+		for i := 0; i < 256; i++ {
+			if offset+i < len(disk) {
+				b.EmuDskFifoBuf[i] = disk[offset+i]
+			} else {
+				b.EmuDskFifoBuf[i] = 0
 			}
 		}
 		b.EmuDskStatus = 0
 
-	case 2: // Close
+	case 0x12: // FIFO Commit Write Sector
+		b.EmuDskFifoMode = true
+		b.EmuDskFifoIdx = 0
+		b.commitDiskSectorWrite(drv, offset, b.EmuDskFifoBuf[:])
 		b.EmuDskStatus = 0
 
 	default:
 		b.EmuDskStatus = 254 // Invalid command
+	}
+}
+
+func (b *Bus) commitDiskSectorWrite(drv int, offset int, sec []byte) {
+	if offset+256 > len(b.Disks[drv]) {
+		grown := make([]byte, offset+256)
+		copy(grown, b.Disks[drv])
+		b.Disks[drv] = grown
+	}
+	copy(b.Disks[drv][offset:offset+256], sec)
+	if drv >= 0 && drv < len(b.DiskFiles) && b.DiskFiles[drv] != nil {
+		_, _ = b.DiskFiles[drv].WriteAt(sec, int64(offset))
 	}
 }
 
@@ -1217,7 +1348,7 @@ func (b *Bus) writeAciaCtrl(val byte) {
 
 func (b *Bus) writeAciaData(val byte) {
 	if b.ConsoleOut != nil {
-		if b.Engine == EngineMulticomp09Fuzix {
+		if b.Engine == EngineMulticomp09Fuzix || b.Engine == EngineJamesBrown {
 			b.ConsoleOut.Write([]byte{val})
 		} else if val == 10 || val == 13 {
 			b.ConsoleOut.Write([]byte{'\n'})
@@ -1641,6 +1772,17 @@ func (b *Bus) LoadDECBIntoTask(task uint8, d *DECB) {
 					b.PhysRam[physAddr] = v
 				}
 				b.Memory[task][uint16(physAddr)] = v
+			} else if b.Engine == EngineJamesBrown {
+				if physAddr < 0x10000 {
+					if physAddr >= 0xFFF0 {
+						b.JbVectorRam[physAddr-0xFFF0] = v
+					} else {
+						b.PhysRam[b.jbPhysAddr(uint16(physAddr))] = v
+					}
+				} else {
+					b.PhysRam[physAddr&b.PhysRamMask] = v
+				}
+				b.Memory[task][uint16(physAddr)] = v
 			} else if b.Engine == EngineDeep65280v2 {
 				if physAddr < 0x10000 {
 					b.PhysRam[b.deepPhysAddr(uint16(physAddr))] = v
@@ -1663,6 +1805,9 @@ func (b *Bus) LoadDECBIntoTask(task uint8, d *DECB) {
 		binary.BigEndian.PutUint16(b.Memory[0][0xFFFE:0x10000], d.ExecAddr)
 		if b.Engine == EngineMulticomp09Fuzix {
 			binary.BigEndian.PutUint16(b.PhysRam[0xFFFE:0x10000], d.ExecAddr)
+		} else if b.Engine == EngineJamesBrown {
+			b.JbVectorRam[0x0E] = byte(d.ExecAddr >> 8)
+			b.JbVectorRam[0x0F] = byte(d.ExecAddr)
 		} else if b.Engine == EngineDeep65280v2 {
 			b.PhysRam[b.deepPhysAddr(0xFFFE)] = byte(d.ExecAddr >> 8)
 			b.PhysRam[b.deepPhysAddr(0xFFFF)] = byte(d.ExecAddr)
