@@ -2,7 +2,9 @@ package gep9
 
 import (
 	"bytes"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -122,5 +124,95 @@ func TestTetherWireCobsAndBeckerTunnel(t *testing.T) {
 	}
 	if !bytes.Equal(dec, pkt) {
 		t.Fatalf("roundtrip mismatch: got %x, want %x", dec, pkt)
+	}
+}
+
+func TestTetherSessionBeckerTxStrictFIFO(t *testing.T) {
+	b := NewBus()
+	b.InitJamesBrown()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	defer inW.Close()
+
+	const totalBytes = 50000
+	var got []byte
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var cur []byte
+		for {
+			n, err := outR.Read(buf)
+			if n > 0 {
+				for _, ch := range buf[:n] {
+					if ch == 0 {
+						if len(cur) > 0 {
+							pkt, decErr := CobsDecode(cur, true)
+							if decErr != nil {
+								_, _ = io.Copy(io.Discard, outR)
+								readDone <- decErr
+								return
+							}
+							if len(pkt) > 1 && pkt[0] == TetherFoggyNet {
+								got = append(got, pkt[1:]...)
+							}
+							cur = cur[:0]
+						}
+					} else {
+						cur = append(cur, ch)
+					}
+				}
+			}
+			if err != nil {
+				if err == io.EOF {
+					readDone <- nil
+				} else {
+					readDone <- err
+				}
+				return
+			}
+		}
+	}()
+
+	ts := StartTetherSession(inR, outW, b, true)
+
+	stopFlusher := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stopFlusher:
+				return
+			default:
+				ts.FlushBeckerTx()
+			}
+		}
+	}()
+
+	for i := 0; i < totalBytes; i++ {
+		b.WriteByte(0xFF46, byte(i*37+13))
+		if i%263 == 262 {
+			_ = b.ReadByte(0xFF45)
+		}
+	}
+	close(stopFlusher)
+	wg.Wait()
+	ts.FlushBeckerTx()
+	ts.Close()
+	_ = outW.Close()
+
+	if err := <-readDone; err != nil {
+		t.Fatalf("reader error: %v", err)
+	}
+	if len(got) != totalBytes {
+		t.Fatalf("got %d bytes, want %d", len(got), totalBytes)
+	}
+	for i := 0; i < totalBytes; i++ {
+		want := byte(i*37 + 13)
+		if got[i] != want {
+			t.Fatalf("FIFO order mismatch at index %d: got 0x%02X, want 0x%02X", i, got[i], want)
+		}
 	}
 }

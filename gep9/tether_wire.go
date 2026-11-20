@@ -162,6 +162,7 @@ func (cw *tetherConsoleWriter) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 	cw.ts.conMu.Lock()
+	defer cw.ts.conMu.Unlock()
 	cw.ts.conBuf = append(cw.ts.conBuf, p...)
 	shouldFlush := len(cw.ts.conBuf) >= 128
 	if !shouldFlush {
@@ -172,9 +173,8 @@ func (cw *tetherConsoleWriter) Write(p []byte) (int, error) {
 			}
 		}
 	}
-	cw.ts.conMu.Unlock()
 	if shouldFlush {
-		cw.ts.FlushConsole()
+		cw.ts.flushConsoleLocked()
 	}
 	return len(p), nil
 }
@@ -200,15 +200,19 @@ func (ts *TetherSession) SendPacket(pkt []byte) error {
 }
 
 // FlushConsole sends any buffered console bytes in C_PUTCHAR (193) chunks.
+// Holding conMu across SendPacket preserves strict FIFO ordering against flusherLoop.
 func (ts *TetherSession) FlushConsole() {
 	ts.conMu.Lock()
+	defer ts.conMu.Unlock()
+	ts.flushConsoleLocked()
+}
+
+func (ts *TetherSession) flushConsoleLocked() {
 	if len(ts.conBuf) == 0 {
-		ts.conMu.Unlock()
 		return
 	}
 	pending := ts.conBuf
 	ts.conBuf = nil
-	ts.conMu.Unlock()
 
 	const maxChunk = 256
 	for len(pending) > 0 {
@@ -226,24 +230,27 @@ func (ts *TetherSession) FlushConsole() {
 
 func (ts *TetherSession) queueBeckerTx(b byte) {
 	ts.bckMu.Lock()
+	defer ts.bckMu.Unlock()
 	ts.bckBuf = append(ts.bckBuf, b)
-	full := len(ts.bckBuf) >= 512
-	ts.bckMu.Unlock()
-	if full {
-		ts.FlushBeckerTx()
+	if len(ts.bckBuf) >= 512 {
+		ts.flushBeckerTxLocked()
 	}
 }
 
 // FlushBeckerTx sends any buffered Becker TX bytes as P_FOGGYNET (184) COBS packets.
+// Holding bckMu across SendPacket preserves strict FIFO byte ordering against flusherLoop.
 func (ts *TetherSession) FlushBeckerTx() {
 	ts.bckMu.Lock()
+	defer ts.bckMu.Unlock()
+	ts.flushBeckerTxLocked()
+}
+
+func (ts *TetherSession) flushBeckerTxLocked() {
 	if len(ts.bckBuf) == 0 {
-		ts.bckMu.Unlock()
 		return
 	}
 	pending := ts.bckBuf
 	ts.bckBuf = nil
-	ts.bckMu.Unlock()
 
 	const maxChunk = 512
 	for len(pending) > 0 {
