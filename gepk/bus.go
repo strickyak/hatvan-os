@@ -70,6 +70,7 @@ type Bus struct {
 	LogOut      io.Writer
 	StdinChan   <-chan byte
 	CurlyEscape bool
+	lastTermCR  bool
 
 	// VM Termination
 	ExitCode byte // $00FF0005
@@ -400,12 +401,18 @@ func (b *Bus) writeIOLocked(addr uint32, val byte) {
 	switch offset {
 	case 0x0000: // Term.Out
 		if b.ConsoleOut != nil {
-			if val == 10 || val == 13 {
+			if val == 10 && b.lastTermCR {
+				b.lastTermCR = false
+			} else if val == 10 || val == 13 {
+				b.lastTermCR = (val == 13)
 				b.ConsoleOut.Write([]byte{'\n'})
-			} else if b.CurlyEscape && !(val >= 32 && val <= 126) {
-				fmt.Fprintf(b.ConsoleOut, "{%d}", val)
 			} else {
-				b.ConsoleOut.Write([]byte{val})
+				b.lastTermCR = false
+				if b.CurlyEscape && !(val >= 32 && val <= 126) {
+					fmt.Fprintf(b.ConsoleOut, "{%d}", val)
+				} else {
+					b.ConsoleOut.Write([]byte{val})
+				}
 			}
 		}
 

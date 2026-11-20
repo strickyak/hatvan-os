@@ -200,6 +200,38 @@ func TermWrite(task byte, srcAddr word, count word) word {
 
 
 var termLineBuf [256]byte
+var TermOpt [32]byte
+
+// TermInit sets default OS-9 SCF PD.OPT bytes for /term.
+func TermInit() {
+	klib.memset(&TermOpt[0], 0, 32)
+	TermOpt[2] = 1   // PD.BSO: 1 = BS, SP, BS
+	TermOpt[4] = 1   // PD.EKO: 1 = Echo enabled
+	TermOpt[5] = 1   // PD.ALF: 1 = Auto linefeed enabled
+	TermOpt[8] = 24  // PD.PAG: 24 lines per page
+	TermOpt[9] = 8   // PD.BSP: Backspace (^H)
+	TermOpt[10] = 24 // PD.DEL: Delete line (^X)
+	TermOpt[11] = 13 // PD.EOR: End of record (CR)
+	TermOpt[12] = 4  // PD.EOF: End of file (^D)
+	TermOpt[16] = 3  // PD.INT: Interrupt (^C)
+	TermOpt[17] = 5  // PD.QUT: Quit (^E)
+	TermOpt[18] = 8  // PD.BSE: Backspace echo char (^H)
+	TermOpt[19] = 7  // PD.OVF: Line overflow char (BEL)
+}
+
+func termEraseOne() {
+	if TermOpt[4] != 0 {
+		bse := TermOpt[18]
+		if bse == 0 {
+			bse = 8
+		}
+		hal.PutChar(bse)
+		if TermOpt[2] != 0 {
+			hal.PutChar(' ')
+			hal.PutChar(bse)
+		}
+	}
+}
 
 // TermReadLn reads a cooked line of text from console into user buffer.
 // Returns number of bytes read including line terminator.
@@ -214,6 +246,12 @@ func TermReadLn(task byte, dstAddr word, maxLen word, lineMode byte) word {
 
 		// Handle Return / Newline
 		if c == '\r' || c == '\n' {
+			if TermOpt[4] != 0 {
+				hal.PutChar('\r')
+				if TermOpt[5] != 0 {
+					hal.PutChar('\n')
+				}
+			}
 			endChar := byte('\n')
 			if lineMode == 1 {
 				endChar = '\r'
@@ -231,8 +269,26 @@ func TermReadLn(task byte, dstAddr word, maxLen word, lineMode byte) word {
 			return count
 		}
 
+		// Handle Backspace / DEL
+		if c == 8 || c == 127 || (TermOpt[9] != 0 && c == TermOpt[9]) {
+			if count > 0 {
+				count--
+				termEraseOne()
+			}
+			continue
+		}
+
+		// Handle Delete-Line (^U / ^X)
+		if c == 21 || c == 24 || (TermOpt[10] != 0 && c == TermOpt[10]) {
+			for count > 0 {
+				count--
+				termEraseOne()
+			}
+			continue
+		}
+
 		// Handle Ctrl-D (EOF)
-		if c == 4 {
+		if c == 4 || (TermOpt[12] != 0 && c == TermOpt[12]) {
 			if count == 0 {
 				return 0
 			}
@@ -253,11 +309,19 @@ func TermReadLn(task byte, dstAddr word, maxLen word, lineMode byte) word {
 			return count
 		}
 
-		// Regular characters (input from cooked tty)
+		// Regular printable characters and Tab
 		if (c >= 32 && c <= 126) || c == '\t' {
+			if TermOpt[1] != 0 && c >= 'a' && c <= 'z' {
+				c = c - 32
+			}
 			if count < limit {
 				termLineBuf[count] = c
 				count++
+				if TermOpt[4] != 0 {
+					hal.PutChar(c)
+				}
+			} else if TermOpt[4] != 0 && TermOpt[19] != 0 {
+				hal.PutChar(TermOpt[19])
 			}
 		}
 	}

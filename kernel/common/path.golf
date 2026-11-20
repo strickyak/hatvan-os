@@ -28,6 +28,7 @@ func GetPath(pathId byte) *tables.PathDesc {
 
 // PathInit initializes the global open path table in shared memory
 func PathInit() {
+	dev.TermInit()
 	for i := word(0); i < MAX_PATHS; i++ {
 		pd := &tables.Shared.PathTable[i]
 		klib.memset((*byte)(pd), 0, sizeof[tables.PathDesc]())
@@ -384,7 +385,7 @@ func SysSeekForward(pathId byte, count word) byte {
 	return 0
 }
 
-var pathLineBuf [256]byte
+var pathLineBuf [258]byte
 
 // SysReadLn reads a line of text, terminating on \r or \n
 func SysReadLn(pathId byte, task byte, ubuf *byte, maxLen word, lineMode byte) byte {
@@ -494,6 +495,23 @@ func SysWritLn(pathId byte, task byte, ubuf *byte, count word, lineMode byte) by
 		}
 	}
 
-	return SysWrite(pathId, 0, &pathLineBuf[0], lineLen)
+	origLen := lineLen
+	writeLen := lineLen
+	if (pd.DevType == dev.DEV_TERM && dev.TermOpt[5] != 0) || pd.DevType == dev.DEV_LOG {
+		if lineLen > 0 {
+			last := pathLineBuf[lineLen-1]
+			if last == '\r' || last == '\n' {
+				pathLineBuf[lineLen-1] = '\r'
+				pathLineBuf[lineLen] = '\n'
+				writeLen = lineLen + 1
+			}
+		}
+	}
+
+	err := SysWrite(pathId, 0, &pathLineBuf[0], writeLen)
+	if err == 0 {
+		TransferredBytes = origLen
+	}
+	return err
 }
 

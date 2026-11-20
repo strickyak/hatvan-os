@@ -164,6 +164,19 @@ func dispatchGetStt(curPID byte) {
 	pd := path.GetPath(pathId)
 
 	code := UserFrame.B
+	if code == 0x00 { // SS.Opt (read 32-byte path descriptor option section)
+		if pd.DevType == dev.DEV_TERM {
+			hal.DMACopy(0, word(&dev.TermOpt[0]), curPID, UserFrame.X, 32)
+		} else {
+			klib.memset(&pathBuf[0], 0, 32)
+			if pd.DevType == dev.DEV_DISK {
+				pathBuf[0] = 1
+			}
+			hal.DMACopy(0, word(&pathBuf[0]), curPID, UserFrame.X, 32)
+		}
+		UserFrame.CC &^= 1
+		return
+	}
 	if code == 0x26 { // SS.ScSiz (screen size)
 		UserFrame.X = 80
 		UserFrame.CC &^= 1
@@ -309,6 +322,12 @@ func dispatchPath(curPID byte, callNum byte) bool {
 	}
 
 	if callNum == I_SETSTT {
+		if UserFrame.B == 0x00 && UserFrame.A < proc.PROC_MAX_PATHS {
+			pathId := proc.GetProc(curPID).Paths[UserFrame.A]
+			if pathId < path.MAX_PATHS && path.GetPath(pathId).DevType == dev.DEV_TERM {
+				hal.DMACopy(curPID, UserFrame.X, 0, word(&dev.TermOpt[0]), 32)
+			}
+		}
 		UserFrame.CC &^= 1
 		return true
 	}

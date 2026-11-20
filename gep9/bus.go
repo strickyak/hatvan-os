@@ -53,6 +53,7 @@ type Bus struct {
 	LogOut      io.Writer
 	StdinChan   <-chan byte
 	CurlyEscape bool
+	lastTermCR  bool
 
 	// Hatvan Disk I/O ($FF10..$FF1B)
 	DiskDrive      byte      // $FF10: Drive unit selector (0..3)
@@ -568,12 +569,18 @@ func (b *Bus) writeIO(addr uint16, val byte) {
 	switch addr {
 	case 0xFF00: // Term.Out (putchar)
 		if b.ConsoleOut != nil {
-			if val == 10 || val == 13 {
+			if val == 10 && b.lastTermCR {
+				b.lastTermCR = false
+			} else if val == 10 || val == 13 {
+				b.lastTermCR = (val == 13)
 				b.ConsoleOut.Write([]byte{'\n'})
-			} else if b.CurlyEscape && !(val >= 32 && val <= 126) {
-				fmt.Fprintf(b.ConsoleOut, "{%d}", val)
 			} else {
-				b.ConsoleOut.Write([]byte{val})
+				b.lastTermCR = false
+				if b.CurlyEscape && !(val >= 32 && val <= 126) {
+					fmt.Fprintf(b.ConsoleOut, "{%d}", val)
+				} else {
+					b.ConsoleOut.Write([]byte{val})
+				}
 			}
 		}
 

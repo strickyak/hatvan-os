@@ -178,7 +178,7 @@ func RunCommand(line *byte) byte {
 
 	// 4. Check builtin commands
 	if klib.streq(&cmdName[0], (*byte)("help")) {
-		printStr((*byte)("Hatvan OS Shell Builtins: help, exit, pwd, pxd, cd, cx\n"))
+		printStr((*byte)("Hatvan OS Shell Builtins: help, exit, pwd, pxd, cd, cx\r\n"))
 		return 0
 	}
 
@@ -192,11 +192,11 @@ func RunCommand(line *byte) byte {
 		procEntry := proc.GetProc(curPID)
 		if procEntry.CwdPath[0] != 0 {
 			printStr(&procEntry.CwdPath[0])
-			hal.PutChar('\n')
+			printStr((*byte)("\r\n"))
 		} else {
 			printStr((*byte)("/d"))
 			hal.PutChar('0' + procEntry.CwdDrive)
-			hal.PutChar('\n')
+			printStr((*byte)("\r\n"))
 		}
 		return 0
 	}
@@ -206,11 +206,11 @@ func RunCommand(line *byte) byte {
 		procEntry := proc.GetProc(curPID)
 		if procEntry.CxdPath[0] != 0 {
 			printStr(&procEntry.CxdPath[0])
-			hal.PutChar('\n')
+			printStr((*byte)("\r\n"))
 		} else {
 			printStr((*byte)("/d"))
 			hal.PutChar('0' + procEntry.CxdDrive)
-			hal.PutChar('\n')
+			printStr((*byte)("\r\n"))
 		}
 		return 0
 	}
@@ -227,7 +227,7 @@ func RunCommand(line *byte) byte {
 		argBuf[end] = 0
 		err := proc.SysChgDir(&argBuf[idx], 0)
 		if err != 0 {
-			printStr((*byte)("cd: path not found\n"))
+			printStr((*byte)("cd: path not found\r\n"))
 		}
 		return err
 	}
@@ -244,7 +244,7 @@ func RunCommand(line *byte) byte {
 		argBuf[end] = 0
 		err := proc.SysChgDir(&argBuf[idx], path.MODE_EXEC)
 		if err != 0 {
-			printStr((*byte)("cx: path not found\n"))
+			printStr((*byte)("cx: path not found\r\n"))
 		}
 		return err
 	}
@@ -254,7 +254,7 @@ func RunCommand(line *byte) byte {
 	cpid := proc.ForkedChildPID
 	if err != 0 {
 		printStr(&cmdName[0])
-		printStr((*byte)(": not found\n"))
+		printStr((*byte)(": not found\r\n"))
 		return err
 	}
 
@@ -269,7 +269,7 @@ func RunCommand(line *byte) byte {
 				}
 				curP.Paths[0] = newPathId
 			} else {
-				printStr((*byte)("cannot open redirection input\n"))
+				printStr((*byte)("cannot open redirection input\r\n"))
 			}
 		}
 
@@ -283,7 +283,7 @@ func RunCommand(line *byte) byte {
 				}
 				curP.Paths[1] = newPathId
 			} else {
-				printStr((*byte)("cannot create redirection file\n"))
+				printStr((*byte)("cannot create redirection file\r\n"))
 			}
 		}
 
@@ -304,7 +304,7 @@ func RunCommand(line *byte) byte {
 				if wst != 0 {
 					printStr((*byte)("ERROR "))
 					printDec(wst)
-					hal.PutChar('\n')
+					printStr((*byte)("\r\n"))
 				}
 				return wst
 			}
