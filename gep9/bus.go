@@ -108,7 +108,6 @@ type Bus struct {
 	TaskFlags       [256]byte
 
 	// EMBIGGEN 8KB page mapping ($FF40..$FF47)
-	Embiggen       bool
 	EmbiggenMMap   [256][8]byte
 	EmbiggenBlocks [256][256]*[8192]byte
 
@@ -202,9 +201,6 @@ func NewBus() *Bus {
 		ConsoleOut:          os.Stdout,
 		LogOut:              os.Stderr,
 		Pia1Cra:             0x04,
-	}
-	if os.Getenv("HATVAN_EMBIGGEN") == "1" || strings.ToLower(os.Getenv("HATVAN_EMBIGGEN")) == "true" {
-		b.Embiggen = true
 	}
 	for t := 0; t < 256; t++ {
 		for s := 0; s < 8; s++ {
@@ -301,7 +297,7 @@ func (b *Bus) ReadByte(addr uint16) byte {
 	}
 
 	// EMBIGGEN MMAP Vector at $FF40..$FF47 (accessible to all tasks without trap)
-	if b.Embiggen && addr >= 0xFF40 && addr <= 0xFF47 {
+	if addr >= 0xFF40 && addr <= 0xFF47 {
 		return b.EmbiggenMMap[b.CurrentTask][addr-0xFF40]
 	}
 
@@ -316,19 +312,15 @@ func (b *Bus) ReadByte(addr uint16) byte {
 	// Shared Memory Curtain for Tasks 0, 1, and 2
 	curtain := uint16(b.SharedMemoryCurtain & 0xFFFF)
 	if curtain > 0 && addr >= curtain && b.CurrentTask <= 2 {
-		if !b.Embiggen || b.EmbiggenMMap[b.CurrentTask][addr>>13] == byte(addr>>13) {
+		if b.EmbiggenMMap[b.CurrentTask][addr>>13] == byte(addr>>13) {
 			return b.Memory[0][addr]
 		}
 	}
 
-	if b.Embiggen {
-		slot := addr >> 13
-		offset := addr & 0x1FFF
-		block := b.EmbiggenMMap[b.CurrentTask][slot]
-		return *b.embiggenBytePtr(b.CurrentTask, block, offset)
-	}
-
-	return b.Memory[b.CurrentTask][addr]
+	slot := addr >> 13
+	offset := addr & 0x1FFF
+	block := b.EmbiggenMMap[b.CurrentTask][slot]
+	return *b.embiggenBytePtr(b.CurrentTask, block, offset)
 }
 
 // WriteByte writes an 8-bit value to the current task's memory space.
@@ -377,7 +369,7 @@ func (b *Bus) WriteByte(addr uint16, val byte) {
 	}
 
 	// EMBIGGEN MMAP Vector at $FF40..$FF47 (accessible to all tasks without trap)
-	if b.Embiggen && addr >= 0xFF40 && addr <= 0xFF47 {
+	if addr >= 0xFF40 && addr <= 0xFF47 {
 		b.EmbiggenMMap[b.CurrentTask][addr-0xFF40] = val
 		return
 	}
@@ -394,21 +386,16 @@ func (b *Bus) WriteByte(addr uint16, val byte) {
 	// Shared Memory Curtain for Tasks 0, 1, and 2
 	curtain := uint16(b.SharedMemoryCurtain & 0xFFFF)
 	if curtain > 0 && addr >= curtain && b.CurrentTask <= 2 {
-		if !b.Embiggen || b.EmbiggenMMap[b.CurrentTask][addr>>13] == byte(addr>>13) {
+		if b.EmbiggenMMap[b.CurrentTask][addr>>13] == byte(addr>>13) {
 			b.Memory[0][addr] = val
 			return
 		}
 	}
 
-	if b.Embiggen {
-		slot := addr >> 13
-		offset := addr & 0x1FFF
-		block := b.EmbiggenMMap[b.CurrentTask][slot]
-		*b.embiggenBytePtr(b.CurrentTask, block, offset) = val
-		return
-	}
-
-	b.Memory[b.CurrentTask][addr] = val
+	slot := addr >> 13
+	offset := addr & 0x1FFF
+	block := b.EmbiggenMMap[b.CurrentTask][slot]
+	*b.embiggenBytePtr(b.CurrentTask, block, offset) = val
 }
 
 // ReadWord reads a big-endian 16-bit word.
@@ -549,10 +536,7 @@ func (b *Bus) readIO(addr uint16) byte {
 		return 0
 
 	case 0xFF40, 0xFF41, 0xFF42, 0xFF43, 0xFF44, 0xFF45, 0xFF46, 0xFF47:
-		if b.Embiggen {
-			return b.EmbiggenMMap[b.CurrentTask][addr-0xFF40]
-		}
-		panic(fmt.Errorf("%w: read at unmapped 0x%04X in Task 0", ErrKernelIOPanic, addr))
+		return b.EmbiggenMMap[b.CurrentTask][addr-0xFF40]
 
 	default:
 		panic(fmt.Errorf("%w: read at unmapped 0x%04X in Task 0", ErrKernelIOPanic, addr))
@@ -687,11 +671,7 @@ func (b *Bus) writeIO(addr uint16, val byte) {
 		}
 
 	case 0xFF40, 0xFF41, 0xFF42, 0xFF43, 0xFF44, 0xFF45, 0xFF46, 0xFF47:
-		if b.Embiggen {
-			b.EmbiggenMMap[b.CurrentTask][addr-0xFF40] = val
-			return
-		}
-		panic(fmt.Errorf("%w: write at unmapped 0x%04X in Task 0", ErrKernelIOPanic, addr))
+		b.EmbiggenMMap[b.CurrentTask][addr-0xFF40] = val
 
 	default:
 		panic(fmt.Errorf("%w: write at unmapped 0x%04X in Task 0", ErrKernelIOPanic, addr))
@@ -1630,8 +1610,15 @@ func (b *Bus) executeDiskCommand(cmd byte) {
 	}
 }
 
+// ReadTaskByte reads a byte from the specified task's mapped 16-bit address space.
+func (b *Bus) ReadTaskByte(task byte, addr uint16) byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.readTaskByte(task, addr)
+}
+
 func (b *Bus) readTaskByte(task byte, addr uint16) byte {
-	if b.Embiggen && addr >= 0xFF40 && addr <= 0xFF47 {
+	if addr >= 0xFF40 && addr <= 0xFF47 {
 		return b.EmbiggenMMap[task][addr-0xFF40]
 	}
 	if addr >= 0xFF00 {
@@ -1642,21 +1629,18 @@ func (b *Bus) readTaskByte(task byte, addr uint16) byte {
 	}
 	curtain := uint16(b.SharedMemoryCurtain & 0xFFFF)
 	if curtain > 0 && addr >= curtain && task <= 2 {
-		if !b.Embiggen || b.EmbiggenMMap[task][addr>>13] == byte(addr>>13) {
+		if b.EmbiggenMMap[task][addr>>13] == byte(addr>>13) {
 			return b.Memory[0][addr]
 		}
 	}
-	if b.Embiggen {
-		slot := addr >> 13
-		offset := addr & 0x1FFF
-		block := b.EmbiggenMMap[task][slot]
-		return *b.embiggenBytePtr(task, block, offset)
-	}
-	return b.Memory[task][addr]
+	slot := addr >> 13
+	offset := addr & 0x1FFF
+	block := b.EmbiggenMMap[task][slot]
+	return *b.embiggenBytePtr(task, block, offset)
 }
 
 func (b *Bus) writeTaskByte(task byte, addr uint16, val byte) {
-	if b.Embiggen && addr >= 0xFF40 && addr <= 0xFF47 {
+	if addr >= 0xFF40 && addr <= 0xFF47 {
 		b.EmbiggenMMap[task][addr-0xFF40] = val
 		return
 	}
@@ -1668,23 +1652,19 @@ func (b *Bus) writeTaskByte(task byte, addr uint16, val byte) {
 	}
 	curtain := uint16(b.SharedMemoryCurtain & 0xFFFF)
 	if curtain > 0 && addr >= curtain && task <= 2 {
-		if !b.Embiggen || b.EmbiggenMMap[task][addr>>13] == byte(addr>>13) {
+		if b.EmbiggenMMap[task][addr>>13] == byte(addr>>13) {
 			b.Memory[0][addr] = val
 			return
 		}
 	}
-	if b.Embiggen {
-		slot := addr >> 13
-		offset := addr & 0x1FFF
-		block := b.EmbiggenMMap[task][slot]
-		*b.embiggenBytePtr(task, block, offset) = val
-		return
-	}
-	b.Memory[task][addr] = val
+	slot := addr >> 13
+	offset := addr & 0x1FFF
+	block := b.EmbiggenMMap[task][slot]
+	*b.embiggenBytePtr(task, block, offset) = val
 }
 
 func (b *Bus) readTaskPhysByte24(task byte, addr24 uint32) byte {
-	if b.Embiggen && (addr24>>16) > 0 {
+	if (addr24 >> 16) > 0 {
 		block := uint8(addr24 / 8192)
 		offset := uint16(addr24 % 8192)
 		return *b.embiggenBytePtr(task, block, offset)
@@ -1693,7 +1673,7 @@ func (b *Bus) readTaskPhysByte24(task byte, addr24 uint32) byte {
 }
 
 func (b *Bus) writeTaskPhysByte24(task byte, addr24 uint32, val byte) {
-	if b.Embiggen && (addr24>>16) > 0 {
+	if (addr24 >> 16) > 0 {
 		block := uint8(addr24 / 8192)
 		offset := uint16(addr24 % 8192)
 		*b.embiggenBytePtr(task, block, offset) = val
@@ -1797,7 +1777,7 @@ func (b *Bus) LoadDECBIntoTask(task uint8, d *DECB) {
 					b.PhysRam[physAddr&b.PhysRamMask] = v
 				}
 				b.Memory[task][uint16(physAddr)] = v
-			} else if b.Embiggen && physAddr >= 0x10000 {
+			} else if physAddr >= 0x10000 {
 				block := uint8(physAddr / 8192)
 				offset := uint16(physAddr % 8192)
 				*b.embiggenBytePtr(task, block, offset) = v

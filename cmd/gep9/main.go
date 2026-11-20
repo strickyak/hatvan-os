@@ -36,7 +36,6 @@ var (
 	sharedCurtainFlag    = flag.String("shared-curtain", "0xE000", "shared memory curtain address for tasks 0, 1, and 2")
 	engineFlag           = flag.String("engine", "hatvan", "emulation engine: \"hatvan\" (default), \"flat65280v2\", \"deep65280v2\", \"multicomp09fuzix\", or \"jamesbrown\"")
 	ramFlag              = flag.String("ram", "512k", "RAM size for deep65280v2: \"128k\", \"256k\", \"512k\", or \"2m\"")
-	embiggenFlag         = flag.Bool("embiggen", false, "enable EMBIGGEN 8KB page mapping at $FF40..$FF47")
 	coco6BitDacOutFlag   = flag.String("coco-6bit-dac-out", "", "write 8000 Hz 8-bit unsigned mono WAV from CoCo 6-bit DAC at $FF20 (assuming 2*0.89 MHz clock)")
 	coco3GimeTimerFlag   = flag.Bool("coco3-gime-timer", false, "enable CoCo 3 GIME programmable timer ($FF90..$FF95)")
 	jamesBrownFlag       = flag.Bool("jamesbrown", false, "emulate tfr911h_jamesbrown (256KB CoCo 3 GIME/MMU, Track-34 boot, Becker/Info/Audio/RTC)")
@@ -152,9 +151,6 @@ func main() {
 		if v, err := strconv.ParseUint(s, 16, 32); err == nil {
 			bus.SharedMemoryCurtain = uint32(v)
 		}
-	}
-	if *embiggenFlag {
-		bus.Embiggen = true
 	}
 	if *coco6BitDacOutFlag != "" {
 		bus.Coco6BitDacEnabled = true

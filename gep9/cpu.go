@@ -205,17 +205,13 @@ func (c *CPU) setCarry(cond bool) {
 
 // ReadUserString reads a NUL-, CR-, LF-, or high-bit-terminated string from user task memory.
 func (c *CPU) ReadUserString(task byte, addr uint16) string {
-	if int(task) >= len(c.Bus.Memory) {
-		return ""
-	}
-	mem := c.Bus.Memory[task]
 	var b []byte
 	for i := 0; i < 64; i++ {
 		cur := addr + uint16(i)
 		if cur >= 0xFF00 {
 			break
 		}
-		ch := mem[cur]
+		ch := c.Bus.ReadTaskByte(task, cur)
 		if ch == 0 || ch == '\r' || ch == '\n' {
 			break
 		}
@@ -236,20 +232,16 @@ func (c *CPU) ReadUserString(task byte, addr uint16) string {
 
 // ReadUserPreview reads a preview of bytes from user task memory, escaping non-printables.
 func (c *CPU) ReadUserPreview(task byte, addr uint16, maxLen int) string {
-	if int(task) >= len(c.Bus.Memory) {
-		return ""
-	}
 	if maxLen > 32 {
 		maxLen = 32
 	}
-	mem := c.Bus.Memory[task]
 	var res strings.Builder
 	for i := 0; i < maxLen; i++ {
 		cur := addr + uint16(i)
 		if cur >= 0xFF00 {
 			break
 		}
-		ch := mem[cur]
+		ch := c.Bus.ReadTaskByte(task, cur)
 		if ch == '\n' {
 			res.WriteString(`\n`)
 		} else if ch == '\r' {

@@ -207,19 +207,22 @@ func TestBusCurlyEscapeAndNewline(t *testing.T) {
 	bus.ConsoleOut = outBuf
 
 	// Without CurlyEscape:
-	// Newline translation (13 -> \n, 10 -> \n)
+	// Newline translation (standalone 13 -> \n, standalone 10 -> \n, CRLF 13,10 -> single \n)
+	bus.WriteByte(0x00FF0000, 13)
+	bus.WriteByte(0x00FF0000, 'A')
+	bus.WriteByte(0x00FF0000, 10)
 	bus.WriteByte(0x00FF0000, 13)
 	bus.WriteByte(0x00FF0000, 10)
-	bus.WriteByte(0x00FF0000, 'A')
 	bus.WriteByte(0x00FF0000, 7)
-	if got := outBuf.String(); got != "\n\nA\x07" {
-		t.Fatalf("expected \\n\\nA\\x07, got %q", got)
+	if got := outBuf.String(); got != "\nA\n\n\x07" {
+		t.Fatalf("expected \\nA\\n\\n\\x07, got %q", got)
 	}
 
 	// With CurlyEscape:
 	outBuf.Reset()
 	bus.CurlyEscape = true
 	bus.WriteByte(0x00FF0000, 13)
+	bus.WriteByte(0x00FF0000, 10)
 	bus.WriteByte(0x00FF0000, 10)
 	bus.WriteByte(0x00FF0000, ' ')
 	bus.WriteByte(0x00FF0000, 'Z')

@@ -96,8 +96,9 @@ The emulator accepts a primary `.decb` file or raw 64KB `.img` system image, and
   * `$FF21..$FF23`: Source (`Task`, `High`, `Low`).
   * `$FF24..$FF26`: Destination (`Task`, `High`, `Low`).
   * `$FF27`: Write length (`1..255`, or `0 = 256`); Read status (`0 = Busy`, `1 = OKAY`, `>1 = Error / Panic`).
+* **`$FF40..$FF47` (`Embiggen MMAP`):** Always-active 8-byte per-task MMU vector mapping 8KB windows `0..7` across 256 physical 8KB blocks (up to 2 MB per task; initialized to identity `0..7`). Readable and writable by all tasks without trapping.
 * **`$FFF0..$FFFF` (Vectors):** Interrupt and reset vectors in Task 0 RAM. `$FFFE` contains the Reset vector set by the DECB file.
 
 ## Protection Rules
-* Any access to `$FF00..$FFFF` in a user task (Task $\ge 1$) triggers an immediate fatal user trap.
+* Any access to `$FF00..$FFFF` (other than `$FF40..$FF47` `Embiggen MMAP`) in an unblessed user task (Task $\ge 1$) triggers an immediate fatal user trap.
 * Any read or write to unmapped ports within `$FF00..$FFFF` in Task 0 triggers an unrecoverable kernel panic.

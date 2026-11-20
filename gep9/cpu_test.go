@@ -539,19 +539,22 @@ func TestCurlyEscapeAndNewline(t *testing.T) {
 	bus.ConsoleOut = outBuf
 
 	// Without CurlyEscape:
-	// Newline translation (13 -> \n, 10 -> \n)
+	// Newline translation (standalone 13 -> \n, standalone 10 -> \n, CRLF 13,10 -> single \n)
+	bus.WriteByte(0xFF00, 13)
+	bus.WriteByte(0xFF00, 'A')
+	bus.WriteByte(0xFF00, 10)
 	bus.WriteByte(0xFF00, 13)
 	bus.WriteByte(0xFF00, 10)
-	bus.WriteByte(0xFF00, 'A')
 	bus.WriteByte(0xFF00, 7)
-	if got := outBuf.String(); got != "\n\nA\x07" {
-		t.Fatalf("expected \\n\\nA\\x07, got %q", got)
+	if got := outBuf.String(); got != "\nA\n\n\x07" {
+		t.Fatalf("expected \\nA\\n\\n\\x07, got %q", got)
 	}
 
 	// With CurlyEscape:
 	outBuf.Reset()
 	bus.CurlyEscape = true
 	bus.WriteByte(0xFF00, 13)
+	bus.WriteByte(0xFF00, 10)
 	bus.WriteByte(0xFF00, 10)
 	bus.WriteByte(0xFF00, ' ')
 	bus.WriteByte(0xFF00, 'Z')
@@ -1379,46 +1382,8 @@ func TestDeep65280RamSizing(t *testing.T) {
 	}
 }
 
-func TestEmbiggenDisabled(t *testing.T) {
-	bus := NewBus()
-	bus.Embiggen = false
-
-	// Task 0: access to $FF40 should panic with ErrKernelIOPanic
-	func() {
-		defer func() {
-			r := recover()
-			if r == nil {
-				t.Fatalf("expected Task 0 access to $FF40 without EMBIGGEN to panic")
-			}
-			err, ok := r.(error)
-			if !ok || !errors.Is(err, ErrKernelIOPanic) {
-				t.Fatalf("expected ErrKernelIOPanic, got %v", r)
-			}
-		}()
-		bus.CurrentTask = 0
-		bus.ReadByte(0xFF40)
-	}()
-
-	// Task 1: access to $FF40 should panic with ErrUserAccessTrap
-	func() {
-		defer func() {
-			r := recover()
-			if r == nil {
-				t.Fatalf("expected Task 1 access to $FF40 without EMBIGGEN to panic")
-			}
-			err, ok := r.(error)
-			if !ok || !errors.Is(err, ErrUserAccessTrap) {
-				t.Fatalf("expected ErrUserAccessTrap, got %v", r)
-			}
-		}()
-		bus.CurrentTask = 1
-		bus.ReadByte(0xFF40)
-	}()
-}
-
 func TestEmbiggenBasicMapping(t *testing.T) {
 	bus := NewBus()
-	bus.Embiggen = true
 
 	// 1. Task 1 (user task) reading default MMAP vector
 	bus.CurrentTask = 1
@@ -1492,7 +1457,6 @@ func TestEmbiggenBasicMapping(t *testing.T) {
 
 func TestEmbiggenFrozenIOPage(t *testing.T) {
 	bus := NewBus()
-	bus.Embiggen = true
 
 	// Task 0: remap slot 7 ($E000..$FFFF) to block 15
 	bus.CurrentTask = 0
@@ -1542,7 +1506,6 @@ func TestEmbiggenFrozenIOPage(t *testing.T) {
 
 func TestEmbiggenCPUStepping(t *testing.T) {
 	bus := NewBus()
-	bus.Embiggen = true
 	cpu := NewCPU(bus)
 
 	bus.CurrentTask = 1 // User task 1
@@ -1586,7 +1549,6 @@ func TestEmbiggenCPUStepping(t *testing.T) {
 
 func TestEmbiggenDMACopyAndPurge(t *testing.T) {
 	bus := NewBus()
-	bus.Embiggen = true
 
 	// Task 1 remaps slot 2 ($4000..$5FFF) to block 12
 	bus.CurrentTask = 1

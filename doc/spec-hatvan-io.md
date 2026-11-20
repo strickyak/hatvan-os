@@ -48,22 +48,23 @@ This design standardizes on the following core principles:
   - Task 2 = PROCFS Driver
   - Tasks 3..255 = User processes
 - **`AddrHi` (`bits [23..16]`, 8 bits)**:
-  Upper byte of the 24-bit task address space. **Must be `0x00` on non-EMBIGGEN'ed 16-bit systems**.
+  Upper byte of the 24-bit task address space (`0x00` on unpaged 64KB 8/16-bit VMs such as `gepz`, `gepc`, `gep5`, `gep0`).
 - **`AddrMid` (`bits [15..8]`, 8 bits)**:
   Middle byte of the 24-bit task address space (bits 15..8 of standard 16-bit address).
 - **`AddrLo` (`bits [7..0]`, 8 bits)**:
   Low byte of the 24-bit task address space (bits 7..0 of standard 16-bit address).
 
 ### Architectural Interpretation
-1. **Non-EMBIGGEN'ed 16-bit Systems (Standard Flat 64KB)**:
-   - `AddrHi` (`bits [23..16]`) is fixed to `0x00`.
-   - `AddrMid:AddrLo` (`bits [15..0]`) represents the 16-bit task address (`0x0000..0xFFFF`).
-   - *Example*: Task 4, buffer at `$0800` $\implies$ `0x04000800`.
-2. **EMBIGGEN'ed 16-bit Systems (Paged 8KB Windows into 256 Blocks = 2 MB)**:
+1. **Motorola 6809 / Hitachi 6309 (`gep9` — Paged 8KB Windows into 256 Blocks = 2 MB)**:
+   - EMBIGGEN 8KB window mapping (`$FF40..$FF47`) is always active.
    - For direct hardware DMA and Disk streaming, the 24-bit address directly indexes the task's 256 physical 8KB blocks:
      - `Addr[23..13]` (11 bits): Physical 8KB block index (`0..255`).
      - `Addr[12..0]` (13 bits): Byte offset within the 8KB block (`0..8191`).
    - Addresses `0x000000..0x00FFFF` (`AddrHi == 0`) correspond directly to blocks 0..7 under default MMAP `{0, 1, 2, 3, 4, 5, 6, 7}`.
+2. **Unpaged 64KB 8/16-bit VMs (`gepz`, `gepc`, `gep5`, `gep0`)**:
+   - `AddrHi` (`bits [23..16]`) is fixed to `0x00`.
+   - `AddrMid:AddrLo` (`bits [15..0]`) represents the 16-bit task address (`0x0000..0xFFFF`).
+   - *Example*: Task 4, buffer at `$0800` $\implies$ `0x04000800`.
 3. **Motorola 68000 (`gepk`)**:
    - `Addr[23..0]` directly addresses 24-bit physical RAM within `Bus.Tasks[Task]`.
    - A single 32-bit instruction (`move.l d0, $00FF0024`) atomically configures both task and destination memory pointer.
