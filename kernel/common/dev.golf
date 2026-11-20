@@ -287,6 +287,30 @@ func TermReadLn(task byte, dstAddr word, maxLen word, lineMode byte) word {
 			continue
 		}
 
+		// Handle Ctrl-C (Interrupt line)
+		if c == 3 || (TermOpt[16] != 0 && c == TermOpt[16]) {
+			if TermOpt[4] != 0 {
+				hal.PutChar('^')
+				hal.PutChar('C')
+				hal.PutChar('\r')
+				if TermOpt[5] != 0 {
+					hal.PutChar('\n')
+				}
+			}
+			endChar := byte('\n')
+			if lineMode == 1 {
+				endChar = '\r'
+			}
+			termLineBuf[0] = endChar
+			termLineBuf[1] = 0
+			if task == 0 {
+				klib.memcpy((*byte)(dstAddr), &termLineBuf[0], 2)
+			} else {
+				hal.DMACopy(0, word(&termLineBuf[0]), task, dstAddr, 2)
+			}
+			return 1
+		}
+
 		// Handle Ctrl-D (EOF)
 		if c == 4 || (TermOpt[12] != 0 && c == TermOpt[12]) {
 			if count == 0 {
